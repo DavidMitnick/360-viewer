@@ -1,0 +1,574 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>DJI 360 VR 全景宇宙 - Pico 4/Quest 版</title>
+    <style>
+        body { margin: 0; overflow: hidden; background-color: #000; font-family: 'Arial', sans-serif; user-select: none; }
+        #canvas-container { width: 100vw; height: 100vh; display: block; }
+        
+        /* UI 界面 (仅在电脑/手机屏幕显示，VR内不可见) */
+        .ui-panel {
+            position: absolute; top: 20px; left: 20px; z-index: 10;
+            color: white; background: rgba(0, 0, 0, 0.6); padding: 20px;
+            border-radius: 12px; backdrop-filter: blur(8px);
+            border: 1px solid rgba(255,255,255,0.1); max-width: 300px;
+        }
+
+        h1 { margin: 0 0 10px 0; font-size: 20px; color: #00d2ff; text-shadow: 0 0 10px rgba(0, 210, 255, 0.5); }
+        
+        input[type="file"] { display: none; }
+
+        .btn {
+            background: linear-gradient(135deg, #00d2ff, #3a7bd5);
+            border: none; padding: 10px 20px; color: white; border-radius: 25px;
+            cursor: pointer; font-size: 14px; font-weight: bold; margin-right: 10px;
+        }
+        .btn:hover { transform: translateY(-2px); box-shadow: 0 5px 15px rgba(0, 210, 255, 0.4); }
+        .btn-secondary { background: rgba(255,255,255,0.15); backdrop-filter: blur(5px); }
+
+        #controls-panel {
+            position: absolute; bottom: 30px; left: 50%; transform: translateX(-50%);
+            z-index: 10; display: none; gap: 15px;
+        }
+
+        #city-sidebar {
+            position: absolute; top: 20px; right: 20px; width: 200px; max-height: 80vh;
+            overflow-y: auto; z-index: 10; background: rgba(0, 0, 0, 0.6);
+            backdrop-filter: blur(8px); border-radius: 12px; padding: 15px; display: none;
+        }
+        .city-item {
+            display: block; width: 100%; padding: 8px 10px; margin-bottom: 5px;
+            background: rgba(255,255,255,0.05); border: none; border-radius: 6px;
+            color: #ccc; text-align: left; cursor: pointer; transition: 0.2s;
+        }
+        .city-item.active { background: #00d2ff; color: #000; font-weight: bold; }
+
+        #loading {
+            position: absolute; top: 50%; left: 50%; transform: translate(-50%, -50%);
+            color: #00d2ff; font-size: 18px; display: none; text-align: center;
+            z-index: 20; background: rgba(0,0,0,0.8); padding: 20px; border-radius: 10px;
+        }
+        .spinner {
+            width: 40px; height: 40px; border: 4px solid rgba(0,210,255,0.3);
+            border-top: 4px solid #00d2ff; border-radius: 50%;
+            animation: spin 1s linear infinite; margin: 0 auto 10px auto;
+        }
+        @keyframes spin { 0% { transform: rotate(0deg); } 100% { transform: rotate(360deg); } }
+    </style>
+    
+    <script type="importmap">
+        {
+            "imports": {
+                "three": "https://unpkg.com/three@0.160.0/build/three.module.js",
+                "three/addons/": "https://unpkg.com/three@0.160.0/examples/jsm/",
+                "@tweenjs/tween.js": "https://unpkg.com/@tweenjs/tween.js@23.1.1/dist/tween.esm.js"
+            }
+        }
+    </script>
+    <script src="https://cdn.jsdelivr.net/npm/exifr/dist/full.umd.js"></script>
+</head>
+<body>
+
+    <div class="ui-panel">
+        <h1>DJI VR Universe</h1>
+        <label for="file-input" class="btn">📷 上传全景图</label>
+        <input type="file" id="file-input" accept="image/*" multiple>
+        <p style="font-size:12px; margin-top:10px; opacity:0.7; line-height:1.5;">
+            支持 Pico 4 / Quest / Vision Pro<br>
+            VR中按【板机键】抓取/释放水晶球
+        </p>
+    </div>
+
+    <div id="city-sidebar">
+        <h3 style="color:white; margin:0 0 10px 0; font-size:16px;">🌍 拍摄地筛选</h3>
+        <div id="city-list"></div>
+    </div>
+
+    <div id="controls-panel">
+        <button class="btn" id="btn-flat">🗺️ 平铺</button>
+        <button class="btn" id="btn-sphere">🔮 球体</button>
+        <button class="btn btn-secondary" id="btn-close">❌ 关闭</button>
+    </div>
+
+    <div id="loading">
+        <div class="spinner"></div>
+        <div id="loading-text">处理中...</div>
+    </div>
+    
+    <div id="canvas-container"></div>
+
+    <script type="module">
+        import * as THREE from 'three';
+        import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
+        import { VRButton } from 'three/addons/webxr/VRButton.js';
+        import { XRControllerModelFactory } from 'three/addons/webxr/XRControllerModelFactory.js';
+        import TWEEN from '@tweenjs/tween.js';
+
+        let scene, camera, renderer, controls;
+        let raycaster, mouse; // PC 端交互
+        
+        // VR 专属变量
+        let controller1, controller2;
+        let controllerGrip1, controllerGrip2;
+        let vrRaycaster, tempMatrix;
+        let intersected = []; // VR 射线选中的物体
+        
+        const balls = []; 
+        let stars; 
+        let selectedBall = null; 
+        let isAnimating = true; 
+        
+        const BALL_RADIUS = 2.5; 
+        const BOUNDARY = 18; 
+        const cities = new Set();
+        let currentFilterCity = 'All';
+        let audioCtx;
+
+        const container = document.getElementById('canvas-container');
+        const controlsPanel = document.getElementById('controls-panel');
+        const citySidebar = document.getElementById('city-sidebar');
+        const cityListDom = document.getElementById('city-list');
+        
+        function init() {
+            scene = new THREE.Scene();
+            scene.fog = new THREE.FogExp2(0x000000, 0.002);
+
+            camera = new THREE.PerspectiveCamera(60, window.innerWidth / window.innerHeight, 0.1, 1000);
+            camera.position.set(0, 1.6, 25); // VR 中人的眼睛高度约 1.6m
+
+            renderer = new THREE.WebGLRenderer({ antialias: true, alpha: true });
+            renderer.setSize(window.innerWidth, window.innerHeight);
+            renderer.setPixelRatio(window.devicePixelRatio);
+            renderer.toneMapping = THREE.ReinhardToneMapping;
+            
+            // --- 核心改动：开启 XR ---
+            renderer.xr.enabled = true; 
+            container.appendChild(renderer.domElement);
+            
+            // 添加进入 VR 的按钮
+            document.body.appendChild( VRButton.createButton( renderer ) );
+
+            const ambientLight = new THREE.AmbientLight(0xffffff, 1.2); 
+            scene.add(ambientLight);
+            const dirLight = new THREE.DirectionalLight(0xffffff, 2);
+            dirLight.position.set(10, 20, 10);
+            scene.add(dirLight);
+
+            controls = new OrbitControls(camera, renderer.domElement);
+            controls.enableDamping = true;
+            controls.dampingFactor = 0.05;
+            controls.maxDistance = 60;
+            controls.minDistance = 2;
+
+            // PC 射线
+            raycaster = new THREE.Raycaster();
+            mouse = new THREE.Vector2();
+
+            // VR 射线初始化
+            vrRaycaster = new THREE.Raycaster();
+            tempMatrix = new THREE.Matrix4();
+
+            createStars();
+            setupVRControllers(); // 设置 VR 手柄
+
+            window.addEventListener('resize', onWindowResize);
+            window.addEventListener('pointermove', onPointerMove);
+            window.addEventListener('click', onClick);
+            window.addEventListener('click', initAudio, { once: true });
+
+            // --- 核心改动：使用 setAnimationLoop ---
+            renderer.setAnimationLoop(render);
+        }
+
+        // --- VR 手柄设置 ---
+        function setupVRControllers() {
+            // 1. 射线控制器 (用于计算指向)
+            controller1 = renderer.xr.getController( 0 );
+            controller1.addEventListener( 'selectstart', onVRSelectStart );
+            scene.add( controller1 );
+
+            controller2 = renderer.xr.getController( 1 );
+            controller2.addEventListener( 'selectstart', onVRSelectStart );
+            scene.add( controller2 );
+
+            // 2. 手柄模型 (显示手柄外观)
+            const controllerModelFactory = new XRControllerModelFactory();
+            
+            controllerGrip1 = renderer.xr.getControllerGrip( 0 );
+            controllerGrip1.add( controllerModelFactory.createControllerModel( controllerGrip1 ) );
+            scene.add( controllerGrip1 );
+
+            controllerGrip2 = renderer.xr.getControllerGrip( 1 );
+            controllerGrip2.add( controllerModelFactory.createControllerModel( controllerGrip2 ) );
+            scene.add( controllerGrip2 );
+
+            // 3. 视觉射线 (激光笔效果)
+            const geometry = new THREE.BufferGeometry().setFromPoints( [ new THREE.Vector3( 0, 0, 0 ), new THREE.Vector3( 0, 0, - 1 ) ] );
+            const line = new THREE.Line( geometry );
+            line.name = 'line';
+            line.scale.z = 10; // 射线长度
+
+            controller1.add( line.clone() );
+            controller2.add( line.clone() );
+        }
+
+        // --- VR 交互逻辑: 板机键按下 ---
+        function onVRSelectStart( event ) {
+            const controller = event.target;
+            
+            // 如果已经选中了球，再次点击则释放 (Toggle)
+            if (selectedBall) {
+                closePreview();
+                return;
+            }
+
+            // 获取当前射线指向的物体
+            tempMatrix.identity().extractRotation( controller.matrixWorld );
+            vrRaycaster.ray.origin.setFromMatrixPosition( controller.matrixWorld );
+            vrRaycaster.ray.direction.set( 0, 0, - 1 ).applyMatrix4( tempMatrix );
+
+            // 检测交叉
+            const visibleBalls = balls.filter(b => b.visible);
+            const intersects = vrRaycaster.intersectObjects( visibleBalls );
+
+            if ( intersects.length > 0 ) {
+                const object = intersects[ 0 ].object;
+                selectBall(object, true); // true 表示是 VR 模式触发
+                // 简单的触觉反馈 (Pico/Quest 手柄震动)
+                if(event.data && event.data.gamepad && event.data.gamepad.hapticActuators) {
+                     event.data.gamepad.hapticActuators[0].pulse(0.8, 100);
+                }
+            }
+        }
+
+        function initAudio() {
+            if (!audioCtx) audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+        }
+
+        function playCollisionSound(intensity) {
+            if (!audioCtx || audioCtx.state === 'suspended') {
+                if(audioCtx) audioCtx.resume();
+                return;
+            }
+            const vol = Math.min(Math.max(intensity * 0.5, 0.1), 0.8);
+            const oscillator = audioCtx.createOscillator();
+            const gainNode = audioCtx.createGain();
+            oscillator.type = 'sine';
+            oscillator.frequency.setValueAtTime(1800 + Math.random() * 500, audioCtx.currentTime); 
+            oscillator.frequency.exponentialRampToValueAtTime(1200, audioCtx.currentTime + 0.1);
+            gainNode.gain.setValueAtTime(0, audioCtx.currentTime);
+            gainNode.gain.linearRampToValueAtTime(vol, audioCtx.currentTime + 0.01);
+            gainNode.gain.exponentialRampToValueAtTime(0.001, audioCtx.currentTime + 0.3);
+            oscillator.connect(gainNode);
+            gainNode.connect(audioCtx.destination);
+            oscillator.start();
+            oscillator.stop(audioCtx.currentTime + 0.3);
+        }
+
+        function createStars() {
+            const geometry = new THREE.BufferGeometry();
+            const count = 3000;
+            const positions = new Float32Array(count * 3);
+            for (let i = 0; i < count; i++) {
+                positions[i * 3] = (Math.random() - 0.5) * 300;
+                positions[i * 3 + 1] = (Math.random() - 0.5) * 300;
+                positions[i * 3 + 2] = (Math.random() - 0.5) * 300;
+            }
+            geometry.setAttribute('position', new THREE.BufferAttribute(positions, 3));
+            const material = new THREE.PointsMaterial({ size: 0.15, color: 0xffffff, transparent: true, opacity: 0.8 });
+            stars = new THREE.Points(geometry, material);
+            scene.add(stars);
+        }
+
+        async function getCityFromCoords(lat, lon) {
+            try {
+                const url = `https://api.bigdatacloud.net/data/reverse-geocode-client?latitude=${lat}&longitude=${lon}&localityLanguage=zh`;
+                const response = await fetch(url);
+                if (!response.ok) throw new Error(`HTTP error! status: ${response.status}`);
+                const data = await response.json();
+                if (data) {
+                    let cityName = data.locality || data.city || data.principalSubdivision;
+                    if(cityName) return cityName.replace(/市$/, '');
+                }
+                return "未知地点";
+            } catch (error) {
+                console.warn("地理编码失败:", error);
+                return "未知地点";
+            }
+        }
+
+        const fileInput = document.getElementById('file-input');
+        fileInput.addEventListener('change', async function(e) {
+            const files = e.target.files;
+            if(!files.length) return;
+            document.getElementById('loading').style.display = 'block';
+            for (let i = 0; i < files.length; i++) {
+                const file = files[i];
+                let gpsCity = "未分类";
+                try {
+                    let gps = await exifr.gps(file);
+                    if (gps && gps.latitude) {
+                        await new Promise(r => setTimeout(r, 200)); 
+                        gpsCity = await getCityFromCoords(gps.latitude, gps.longitude);
+                    } 
+                } catch (err) { console.error(err); }
+                await new Promise((resolve) => {
+                    const reader = new FileReader();
+                    reader.onload = function(event) {
+                        const img = new Image();
+                        img.src = event.target.result;
+                        img.onload = () => { createCrystalBall(img.src, gpsCity); resolve(); };
+                        img.onerror = () => resolve(); 
+                    };
+                    reader.readAsDataURL(file);
+                });
+            }
+            document.getElementById('loading').style.display = 'none';
+        });
+
+        function updateCitySidebar(newCity) {
+            if (!cities.has(newCity)) {
+                cities.add(newCity);
+                citySidebar.style.display = 'block';
+                renderCityButtons();
+            }
+        }
+
+        function renderCityButtons() {
+            const sortedCities = Array.from(cities).sort((a, b) => a.localeCompare(b, 'zh-CN'));
+            let html = `<button class="city-item ${currentFilterCity === 'All' ? 'active' : ''}" onclick="window.filterCity('All')">全部 (${balls.length})</button>`;
+            sortedCities.forEach(city => {
+                if(city === "未分类" || city === "解析失败") return;
+                const count = balls.filter(b => b.userData.city === city).length;
+                html += `<button class="city-item ${currentFilterCity === city ? 'active' : ''}" onclick="window.filterCity('${city}')">${city} (${count})</button>`;
+            });
+            const unclassified = ["未分类", "解析失败", "未知地点"];
+            unclassified.forEach(uKey => {
+                if (cities.has(uKey)) {
+                    const count = balls.filter(b => b.userData.city === uKey).length;
+                    if(count > 0) html += `<button class="city-item ${currentFilterCity === uKey ? 'active' : ''}" onclick="window.filterCity('${uKey}')">${uKey} (${count})</button>`;
+                }
+            });
+            cityListDom.innerHTML = html;
+        }
+
+        window.filterCity = function(city) {
+            currentFilterCity = city;
+            renderCityButtons();
+            balls.forEach(ball => {
+                const visible = (city === 'All' || ball.userData.city === city);
+                new TWEEN.Tween(ball.scale).to(visible ? { x: 1, y: 1, z: 1 } : { x: 0, y: 0, z: 0 }, 500).easing(TWEEN.Easing.Back.Out).start();
+                ball.userData.enabled = visible;
+                ball.visible = visible;
+            });
+        };
+
+        function createCrystalBall(imageSrc, city) {
+            const textureLoader = new THREE.TextureLoader();
+            const texture = textureLoader.load(imageSrc);
+            texture.colorSpace = THREE.SRGBColorSpace;
+            const sphereGeo = new THREE.SphereGeometry(BALL_RADIUS, 64, 64);
+            const material = new THREE.MeshBasicMaterial({ map: texture, side: THREE.DoubleSide });
+            const ball = new THREE.Mesh(sphereGeo, material);
+
+            let posFound = false;
+            let attempts = 0;
+            while(!posFound && attempts < 50) {
+                ball.position.set(
+                    (Math.random() - 0.5) * 30,
+                    (Math.random() - 0.5) * 20 + 2, // 稍微抬高一点，适配VR视线
+                    (Math.random() - 0.5) * 15 - 5 // 尽量在前方
+                );
+                let overlap = false;
+                for(let b of balls) {
+                    if(ball.position.distanceTo(b.position) < BALL_RADIUS * 2) { overlap = true; break; }
+                }
+                if(!overlap) posFound = true;
+                attempts++;
+            }
+
+            ball.userData = {
+                velocity: new THREE.Vector3((Math.random()-0.5)*0.05, (Math.random()-0.5)*0.05, (Math.random()-0.5)*0.05),
+                mass: 1, radius: BALL_RADIUS, city: city, enabled: true,
+                originalPosition: new THREE.Vector3(), isFlat: false, texture: texture
+            };
+            scene.add(ball);
+            balls.push(ball);
+            updateCitySidebar(city);
+            renderCityButtons();
+        }
+
+        function updatePhysics() {
+            if (!isAnimating) return;
+            balls.forEach(ball => {
+                if (!ball.userData.enabled || !ball.visible) return;
+                ball.position.add(ball.userData.velocity);
+                ball.rotation.y += 0.002;
+                if (ball.position.x > BOUNDARY || ball.position.x < -BOUNDARY) ball.userData.velocity.x *= -1;
+                if (ball.position.y > BOUNDARY || ball.position.y < -BOUNDARY) ball.userData.velocity.y *= -1;
+                if (ball.position.z > BOUNDARY || ball.position.z < -BOUNDARY) ball.userData.velocity.z *= -1;
+            });
+            for (let i = 0; i < balls.length; i++) {
+                const b1 = balls[i];
+                if (!b1.userData.enabled || !b1.visible) continue;
+                for (let j = i + 1; j < balls.length; j++) {
+                    const b2 = balls[j];
+                    if (!b2.userData.enabled || !b2.visible) continue;
+                    const dist = b1.position.distanceTo(b2.position);
+                    const minDistance = b1.userData.radius + b2.userData.radius;
+                    if (dist < minDistance) {
+                        const relativeVel = new THREE.Vector3().copy(b1.userData.velocity).sub(b2.userData.velocity).length();
+                        if(relativeVel > 0.01) playCollisionSound(relativeVel * 10);
+                        const normal = new THREE.Vector3().copy(b2.position).sub(b1.position).normalize();
+                        const overlap = minDistance - dist;
+                        const correction = normal.clone().multiplyScalar(overlap / 2);
+                        b2.position.add(correction);
+                        b1.position.sub(correction);
+                        const relativeVelocity = new THREE.Vector3().copy(b2.userData.velocity).sub(b1.userData.velocity);
+                        const velAlongNormal = relativeVelocity.dot(normal);
+                        if (velAlongNormal > 0) continue;
+                        const jVal = -(1 + 1) * velAlongNormal;
+                        const impulse = normal.clone().multiplyScalar(jVal / 2);
+                        b1.userData.velocity.sub(impulse);
+                        b2.userData.velocity.add(impulse);
+                    }
+                }
+            }
+        }
+
+        function onPointerMove(event) {
+            mouse.x = (event.clientX / window.innerWidth) * 2 - 1;
+            mouse.y = -(event.clientY / window.innerHeight) * 2 + 1;
+        }
+
+        function onClick() {
+            if(renderer.xr.isPresenting) return; // VR模式下不响应鼠标点击
+            if (selectedBall) return;
+            raycaster.setFromCamera(mouse, camera);
+            const intersects = raycaster.intersectObjects(balls.filter(b => b.visible)); 
+            if (intersects.length > 0) selectBall(intersects[0].object, false);
+        }
+
+        function selectBall(ball, isVR) {
+            selectedBall = ball;
+            isAnimating = false;
+            ball.userData.originalPosition.copy(ball.position);
+
+            // 隐藏其他球
+            balls.forEach(b => {
+                if(b !== ball && b.visible) {
+                    new TWEEN.Tween(b.scale).to({ x: 0, y: 0, z: 0 }, 500).start();
+                }
+            });
+
+            if (isVR) {
+                // --- VR 模式逻辑：移动球到人面前 ---
+                // 获取 VR 相机在世界空间的方向
+                const cameraDir = new THREE.Vector3();
+                camera.getWorldDirection(cameraDir);
+                cameraDir.y = 0; // 保持水平
+                cameraDir.normalize();
+
+                // 计算目标位置：相机位置 + 前方 4 米
+                const targetPos = new THREE.Vector3();
+                camera.getWorldPosition(targetPos);
+                targetPos.add(cameraDir.multiplyScalar(4)); 
+                targetPos.y = 1.6; // 稍微抬高到视线水平
+
+                // 球飞过来
+                new TWEEN.Tween(ball.position).to(targetPos, 1000).easing(TWEEN.Easing.Cubic.Out).start();
+                
+                // 让球正对用户
+                // 简单的做法是让球旋转到特定角度，或者使用 lookAt (需每帧更新，这里简化为动画)
+                new TWEEN.Tween(ball.rotation).to({ x: 0, y: -Math.PI / 2, z: 0 }, 1000).start();
+
+            } else {
+                // --- PC 模式逻辑：移动球到原点，移动相机 ---
+                new TWEEN.Tween(ball.position).to({ x: 0, y: 0, z: 0 }, 1000).easing(TWEEN.Easing.Cubic.Out).start();
+                new TWEEN.Tween(ball.rotation).to({ x: 0, y: -Math.PI / 2, z: 0 }, 1000).start();
+                new TWEEN.Tween(camera.position).to({ x: 0, y: 0, z: 8 }, 1000).easing(TWEEN.Easing.Cubic.Out)
+                    .onComplete(() => controlsPanel.style.display = 'flex')
+                    .start();
+                citySidebar.style.display = 'none';
+            }
+        }
+
+        function closePreview() {
+            if (!selectedBall) return;
+            if(selectedBall.userData.isFlat) toggleFlatMode(selectedBall, false);
+
+            if (!renderer.xr.isPresenting) {
+                controlsPanel.style.display = 'none';
+                if(cities.size > 0) citySidebar.style.display = 'block';
+                new TWEEN.Tween(camera.position).to({ x: 0, y: 0, z: 25 }, 800).start();
+            }
+
+            // 球回到原位
+            new TWEEN.Tween(selectedBall.position).to(selectedBall.userData.originalPosition, 800).start();
+
+            // 恢复其他球
+            balls.forEach(b => {
+                const isVisible = (currentFilterCity === 'All' || b.userData.city === currentFilterCity);
+                if(isVisible) {
+                    new TWEEN.Tween(b.scale).to({ x: 1, y: 1, z: 1 }, 800).start();
+                }
+            });
+
+            setTimeout(() => { selectedBall = null; isAnimating = true; }, 800);
+        }
+
+        // PC 按钮事件
+        document.getElementById('btn-close').addEventListener('click', closePreview);
+        document.getElementById('btn-flat').addEventListener('click', () => { if(selectedBall && !selectedBall.userData.isFlat) toggleFlatMode(selectedBall, true); });
+        document.getElementById('btn-sphere').addEventListener('click', () => { if(selectedBall && selectedBall.userData.isFlat) toggleFlatMode(selectedBall, false); });
+
+        function toggleFlatMode(mesh, toFlat) {
+            mesh.userData.isFlat = toFlat;
+            const duration = 1000;
+            if (toFlat) {
+                const planeGeo = new THREE.PlaneGeometry(8, 4);
+                const planeMat = new THREE.MeshBasicMaterial({ map: mesh.userData.texture, side: THREE.DoubleSide });
+                const planeMesh = new THREE.Mesh(planeGeo, planeMat);
+                planeMesh.position.copy(mesh.position);
+                planeMesh.rotation.copy(mesh.rotation);
+                planeMesh.scale.set(0,0,0);
+                mesh.userData.planeRef = planeMesh;
+                scene.add(planeMesh);
+                new TWEEN.Tween(mesh.scale).to({ x: 0.01, y: 0.01, z: 0.01 }, duration).easing(TWEEN.Easing.Back.In).start();
+                new TWEEN.Tween(planeMesh.scale).to({ x: 1, y: 1, z: 1 }, duration).delay(200).easing(TWEEN.Easing.Back.Out).start();
+                // VR中要朝向相机
+                if(renderer.xr.isPresenting) {
+                    planeMesh.lookAt(camera.position);
+                } else {
+                    new TWEEN.Tween(planeMesh.rotation).to({ x: 0, y: 0, z: 0 }, duration).start();
+                }
+            } else {
+                const planeMesh = mesh.userData.planeRef;
+                if(planeMesh) {
+                    new TWEEN.Tween(planeMesh.scale).to({ x: 0, y: 0, z: 0 }, duration).easing(TWEEN.Easing.Back.In)
+                        .onComplete(() => { scene.remove(planeMesh); mesh.userData.planeRef = null; }).start();
+                }
+                new TWEEN.Tween(mesh.scale).to({ x: 1, y: 1, z: 1 }, duration).delay(200).easing(TWEEN.Easing.Back.Out).start();
+            }
+        }
+
+        function render() {
+            TWEEN.update();
+            if(!renderer.xr.isPresenting) controls.update(); // PC模式才更新控制器
+            if(stars) stars.rotation.y += 0.0005;
+            updatePhysics();
+            renderer.render(scene, camera);
+        }
+
+        function onWindowResize() {
+            camera.aspect = window.innerWidth / window.innerHeight;
+            camera.updateProjectionMatrix();
+            renderer.setSize(window.innerWidth, window.innerHeight);
+        }
+
+        init();
+    </script>
+</body>
+</html>
